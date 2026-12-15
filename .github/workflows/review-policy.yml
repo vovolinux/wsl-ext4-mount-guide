@@ -1,0 +1,158 @@
+name: PR approval policy
+
+on:
+  pull_request_target:
+    branches:
+      - main
+    types:
+      - opened
+      - reopened
+      - synchronize
+      - ready_for_review
+  pull_request_review:
+    types:
+      - submitted
+      - edited
+      - dismissed
+
+permissions:
+  contents: read
+  pull-requests: read
+  checks: write
+
+jobs:
+  review-policy-runner:
+    name: run-review-policy
+    runs-on: ubuntu-latest
+    steps:
+      - name: Evaluate and report the conditional approval policy
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_EVENT_PATH: ${{ github.event_path }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          node <<'NODE'
+          const fs = require('node:fs');
+
+          const owner = process.env.GITHUB_REPOSITORY.split('/')[0].toLowerCase();
+          const checkName = 'owner-approval-policy';
+          const event = JSON.parse(fs.readFileSync(process.env.GITHUB_EVENT_PATH, 'utf8'));
+          const pullRequest = event.pull_request;
+
+          if (!pullRequest || pullRequest.base.ref !== 'main') {
+            console.log('This policy applies only to pull requests targeting main.');
+            process.exit(0);
+          }
+
+          const number = Number(pullRequest.number);
+          const headSha = pullRequest.head.sha;
+          if (!Number.isSafeInteger(number) || !/^[0-9a-f]{40}$/i.test(headSha)) {
+            throw new Error('The pull request number or head commit is invalid.');
+          }
+
+          const author = pullRequest.user.login.toLowerCase();
+          const [repositoryOwner, repositoryName] = process.env.GITHUB_REPOSITORY.split('/');
+          const api = async (path, method = 'GET', body) => {
+            const response = await fetch(`https://api.github.com${path}`, {
+              method,
+              headers: {
+                Accept: 'application/vnd.github+json',
+                Authorization: `Bearer ${process.env.GH_TOKEN}`,
+                'X-GitHub-Api-Version': '2022-11-28',
+                ...(body ? { 'Content-Type': 'application/json' } : {})
+              },
+              ...(body ? { body: JSON.stringify(body) } : {})
+            });
+
+            if (!response.ok) {
+              throw new Error(`GitHub API request failed: HTTP ${response.status}`);
+            }
+
+            return response.status === 204 ? null : response.json();
+          };
+
+          (async () => {
+            let approved = author === owner;
+            let summary = approved
+              ? 'Owner-authored PR: the owner must review and decide whether to merge.'
+              : `A current approval from ${owner} is required.`;
+
+            if (!approved) {
+              let page = 1;
+              let latestOwnerReview = null;
+
+              while (true) {
+                const reviews = await api(
+                  `/repos/${repositoryOwner}/${repositoryName}/pulls/${number}/reviews?per_page=100&page=${page}`
+                );
+                for (const review of reviews) {
+                  if (review.user?.login?.toLowerCase() !== owner || !review.submitted_at) {
+                    continue;
+                  }
+
+                  if (
+                    !latestOwnerReview ||
+                    review.submitted_at > latestOwnerReview.submitted_at
+                  ) {
+                    latestOwnerReview = review;
+                  }
+                }
+
+                if (reviews.length < 100) {
+                  break;
+                }
+                page += 1;
+              }
+
+              approved =
+                latestOwnerReview?.state === 'APPROVED' &&
+                latestOwnerReview.commit_id === headSha;
+              if (approved) {
+                summary = `PR approved by ${owner} for its current head commit.`;
+              }
+            }
+
+            const externalId = `pr-${number}-${headSha}`;
+            const checks = await api(
+              `/repos/${repositoryOwner}/${repositoryName}/commits/${headSha}/check-runs?check_name=${encodeURIComponent(checkName)}&per_page=100`
+            );
+            const existing = checks.check_runs.find(
+              (check) => check.name === checkName && check.external_id === externalId
+            );
+            const now = new Date().toISOString();
+            const result = {
+              name: checkName,
+              external_id: externalId,
+              status: 'completed',
+              conclusion: approved ? 'success' : 'failure',
+              started_at: now,
+              completed_at: now,
+              output: {
+                title: approved ? 'Review policy satisfied' : 'Owner approval required',
+                summary
+              }
+            };
+
+            if (existing) {
+              await api(
+                `/repos/${repositoryOwner}/${repositoryName}/check-runs/${existing.id}`,
+                'PATCH',
+                result
+              );
+            } else {
+              await api(`/repos/${repositoryOwner}/${repositoryName}/check-runs`, 'POST', {
+                ...result,
+                head_sha: headSha
+              });
+            }
+
+            console.log(
+              approved
+                ? 'Conditional review policy satisfied.'
+                : `A review approval from ${owner} for the current commit is required.`
+            );
+          })().catch((error) => {
+            console.error(error.message);
+            process.exitCode = 1;
+          });
+          NODE
